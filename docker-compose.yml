@@ -12,7 +12,7 @@ services:
       DRILL_RELAY_B_PORT: "9102"
       DRILL_DATA_DIR: /app/data
     volumes:
-      - drill-data:/app/data  # 收到的成品文件
+      - drill-data:/app/data  # 成品、差量基准与临时组装镜像
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
       interval: 15s

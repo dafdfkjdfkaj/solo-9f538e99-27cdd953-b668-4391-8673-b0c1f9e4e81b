@@ -38,6 +38,7 @@ from aioquic.quic.events import (
 logger = logging.getLogger("drill.quic")
 
 ALPN = ["drill/1"]
+DELTA_ALPN = ["drill-delta/1"]
 
 
 def norm_addr(addr: tuple) -> tuple[str, int]:
@@ -55,7 +56,13 @@ def v6_addr(naddr: tuple[str, int]) -> tuple:
 
 
 class DrillServerProtocol(QuicConnectionProtocol):
-    """QUIC server side: receives the uploaded file, drives the drill session."""
+    """QUIC server side: receives the uploaded file, drives the drill session.
+
+    The same listener serves two ALPNs.  When the negotiated protocol is the
+    delta one, stream data is handed to the delta engine instead of the
+    full-upload session; both still arrive over the real QUIC connection
+    through relay A.
+    """
 
     def __init__(self, *args, core=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -63,12 +70,17 @@ class DrillServerProtocol(QuicConnectionProtocol):
         self._streams: dict[int, dict] = {}
         # path name of the datagram currently being processed (set below)
         self._rx_path: str | None = None
+        self._delta = False
 
     def datagram_received(self, data, addr) -> None:
-        session = self._core.session
         path = self._core.path_name_for(norm_addr(addr))
-        if session is not None:
-            session.count_server_rx(path)
+        if self._delta:
+            if path is not None:
+                self._core.delta_path_packets[path] += 1
+        else:
+            session = self._core.session
+            if session is not None:
+                session.count_server_rx(path)
         self._rx_path = path
         try:
             super().datagram_received(data, addr)
@@ -76,14 +88,23 @@ class DrillServerProtocol(QuicConnectionProtocol):
             self._rx_path = None
 
     def quic_event_received(self, event) -> None:
-        session = self._core.session
         if isinstance(event, HandshakeCompleted):
+            if event.alpn_protocol in DELTA_ALPN:
+                self._delta = True
+                logger.info("delta drill connection established via path A")
+                return
             self._core.server_protocol = self
+            session = self._core.session
             if session is not None:
                 session.server_odcid = (
                     self._quic.original_destination_connection_id.hex()
                 )
                 session.log("QUIC handshake completed (client reached us via path A)")
+        if self._delta:
+            if isinstance(event, StreamDataReceived):
+                self._on_delta_stream(event)
+            return
+        session = self._core.session
         if session is None:
             return
         if isinstance(event, StreamDataReceived):
@@ -124,6 +145,21 @@ class DrillServerProtocol(QuicConnectionProtocol):
             )
         elif end_stream and not session.completed.is_set():
             session.log("WARNING: client stream ended before the file was complete")
+
+    def _on_delta_stream(self, event: StreamDataReceived) -> None:
+        engine = self._core.delta_engine
+        session = self._core.delta_session
+        if engine is None or session is None:
+            return
+        st = self._streams.setdefault(
+            event.stream_id, {"buf": bytearray(), "header": None}
+        )
+        st["buf"] += event.data
+        try:
+            engine.on_server_data(self, event.stream_id, st, event.end_stream, session)
+        except Exception as exc:  # noqa: BLE001 - surfaced through a receipt
+            logger.exception("delta server processing failed")
+            engine.fail(self, event.stream_id, session, exc)
 
 
 class DrillClientProtocol(QuicConnectionProtocol):

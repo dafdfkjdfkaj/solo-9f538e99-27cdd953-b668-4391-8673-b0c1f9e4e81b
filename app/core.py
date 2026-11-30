@@ -14,6 +14,10 @@ Scenario (collector upload, operator verifies the backup egress can take over):
    the upload simply finishes on path A.
 
 Both outcomes use the same QUIC connection and the same upload stream.
+
+The same server also serves the **delta** drill (see ``delta_core``): a
+second ALPN (``drill-delta/1``) is routed to the delta protocol, so both
+drills share one QUIC listener and the same relay A.
 """
 
 from __future__ import annotations
@@ -28,19 +32,25 @@ import ssl
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 from aioquic.asyncio import connect, serve
 from aioquic.quic.configuration import QuicConfiguration
 
+from . import sample
 from .certs import generate_selfsigned_cert
+from .delta import BaselineStore, make_baseline
+from .delta_core import DeltaEngine, DeltaParams
+from .delta_proto import DELTA_ALPN
 from .quic_parts import ALPN, DrillClientProtocol, DrillServerProtocol, norm_addr
 from .relay import UdpRelay
 
 logger = logging.getLogger("drill.core")
 
 MAX_FLOW = 1 << 26  # 64 MiB connection / stream flow-control limits
+
+ALL_ALPN = ALPN + DELTA_ALPN
 
 
 class DrillBusyError(Exception):
@@ -56,12 +66,13 @@ class DrillParams:
     probe_timeout_ms: int = 600     # how long to wait for backup path validation
     settle_ms: int = 100            # let traffic flow via B before closing path A
     seed: int | None = None         # sample file content seed (reproducible)
+    rewrite_blocks: list[int] = field(default_factory=list)
     overall_timeout_s: float = 30.0
 
 
 class DrillSession:
-    """State of one drill run, shared between the server protocol and the
-    orchestrator (all on one event loop)."""
+    """State of one full-upload drill run, shared between the server protocol
+    and the orchestrator (all on one event loop)."""
 
     def __init__(self, core: DrillCore, params: DrillParams) -> None:
         self.core = core
@@ -102,6 +113,7 @@ class DrillSession:
         self.expected_sha256: str | None = None
         self.receipt: dict | None = None
         self.error: str | None = None
+        self.baseline_id: str | None = None
 
     # -- helpers ------------------------------------------------------------
 
@@ -167,7 +179,9 @@ class DrillSession:
         receipt = self.receipt or self.receipt_payload or {}
         received_sha = receipt.get("sha256")
         return {
+            "mode": "full",
             "drill_id": self.drill_id,
+            "baseline_id": self.baseline_id,
             "switch_result": self.switch_result or "failed",
             "switch_reason": self.switch_reason or self.error,
             "backup_cut": self.params.backup_cut,
@@ -228,11 +242,20 @@ class DrillCore:
         self.quic_addr = (host, quic_port)
         self.relay_a_addr = (host, relay_a_port)
         self.relay_b_addr = (host, relay_b_port)
-        self.data_dir = data_dir
+        self.data_dir = os.path.abspath(data_dir)
+        self.output_dir = os.path.join(self.data_dir, "output")
+        self.baseline_dir = os.path.join(self.data_dir, "baselines")
+        self.work_root = os.path.join(self.data_dir, "work")
 
         self.session: DrillSession | None = None
         self.server_protocol: DrillServerProtocol | None = None
         self.lock = asyncio.Lock()
+
+        # delta drill state (one at a time, shares the lock with full drills)
+        self.store: BaselineStore | None = None
+        self.delta_session = None
+        self.delta_engine: DeltaEngine | None = None
+        self.delta_path_packets = {"A": 0, "B": 0}
 
         self.server = None
         self.relay_a: UdpRelay | None = None
@@ -264,7 +287,7 @@ class DrillCore:
         cert_path, key_path = generate_selfsigned_cert(self._tmpdir.name)
         config = QuicConfiguration(
             is_client=False,
-            alpn_protocols=ALPN,
+            alpn_protocols=ALL_ALPN,
             max_data=MAX_FLOW,
             max_stream_data=MAX_FLOW,
             idle_timeout=30,
@@ -284,7 +307,9 @@ class DrillCore:
                 lambda r=relay: r, local_addr=addr
             )
             self._relay_transports.append(transport)
-        os.makedirs(self.data_dir, exist_ok=True)
+        for path in (self.data_dir, self.output_dir, self.work_root):
+            os.makedirs(path, exist_ok=True)
+        self.store = BaselineStore(self.baseline_dir)
         logger.info(
             "drill core started: quic=%s relayA=%s relayB=%s data=%s",
             self.quic_addr, self.relay_a_addr, self.relay_b_addr, self.data_dir,
@@ -298,7 +323,7 @@ class DrillCore:
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
 
-    # -- the drill ---------------------------------------------------------------
+    # -- the full-upload drill ---------------------------------------------------
 
     async def run_drill(self, params: DrillParams) -> dict:
         if self.lock.locked():
@@ -333,14 +358,13 @@ class DrillCore:
             self.relay_b.cut_down = True
         session.log(f"relays reset; backup path one-way cut mode: {p.backup_cut}")
 
-        if p.seed is not None:
-            data = random.Random(p.seed).randbytes(p.size)
-        else:
-            data = os.urandom(p.size)
+        rewrite_blocks = sample.validate_rewrite_blocks(p.rewrite_blocks, p.size)
+        data = sample.generate_sample(p.seed, p.size, rewrite_blocks)
         session.expected_sha256 = hashlib.sha256(data).hexdigest()
         session.log(
             f"sample file generated: {session.file_name} ({p.size} bytes, "
-            f"sha256 {session.expected_sha256[:16]}…)"
+            f"sha256 {session.expected_sha256[:16]}…"
+            + (f", rewritten blocks {rewrite_blocks})" if rewrite_blocks else ")")
         )
 
         client_config = QuicConfiguration(
@@ -368,6 +392,7 @@ class DrillCore:
                     "size": p.size,
                     "sha256": session.expected_sha256,
                     "drill_id": session.drill_id,
+                    "rewrite_blocks": rewrite_blocks,
                 }
             ).encode() + b"\n"
             client._quic.send_stream_data(stream_id, header)
@@ -391,6 +416,32 @@ class DrillCore:
                 await asyncio.gather(sender, watcher, return_exceptions=True)
             session.client_active_path_end = self.path_name_for(
                 norm_addr(client._quic._network_paths[0].addr)
+            )
+
+        # a successful, reproducible upload becomes a registered baseline
+        if (
+            session.receipt
+            and session.receipt.get("sha256_match")
+            and p.seed is not None
+            and self.store is not None
+            and session.saved_to
+        ):
+            self.store.register(
+                make_baseline(
+                    drill_id=session.drill_id,
+                    name=session.file_name,
+                    size=p.size,
+                    seed=p.seed,
+                    rewrite_blocks=rewrite_blocks,
+                    sha256=session.receipt["sha256"],
+                    saved_to=session.saved_to,
+                    block_hashes=sample.block_hashes(data),
+                )
+            )
+            session.baseline_id = session.drill_id
+            session.log(
+                f"registered baseline {session.drill_id} (seed={p.seed}, "
+                f"size={p.size}) for delta drills"
             )
 
     async def _send_body(
@@ -495,6 +546,29 @@ class DrillCore:
             "backup path validated, delivered subsequent body and returned receipts; "
             "original path closed before the file completed"
         )
+
+    # -- the delta drill ---------------------------------------------------------
+
+    async def run_delta(self, params: DeltaParams) -> dict:
+        if self.lock.locked():
+            raise DrillBusyError()
+        async with self.lock:
+            engine = DeltaEngine(self, params)
+            self.delta_engine = engine
+            try:
+                return await asyncio.wait_for(
+                    engine.run(), timeout=params.overall_timeout_s
+                )
+            except asyncio.TimeoutError:
+                return {
+                    "mode": "delta",
+                    "status": "failed",
+                    "error": f"delta drill timed out after {params.overall_timeout_s}s",
+                    "reason": "overall timeout",
+                }
+            finally:
+                self.delta_engine = None
+                self.delta_session = None
 
     @staticmethod
     async def _wait_until(pred, timeout: float) -> bool:
